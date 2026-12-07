@@ -94,6 +94,7 @@ internal final class IdeviceGateway {
     private var isInitialized = false
     private var coreDeviceFallbackData: Data?
     private var coreDeviceProvider: OpaquePointer?
+    private let connectionLock = NSRecursiveLock()
 
     private(set) var isRPPairing: Bool = false
     private(set) var pairingFileType: PairingProtocol = .unknown
@@ -148,6 +149,8 @@ internal final class IdeviceGateway {
     }
 
     private func cleanup() {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] cleanup() called")
         isInitialized = false
         coreDeviceFallbackData = nil
@@ -190,6 +193,8 @@ internal final class IdeviceGateway {
     }
 
     private func invalidateConnection() {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
         if let handshake = handshake {
             rsd_handshake_free(handshake)
@@ -206,6 +211,8 @@ internal final class IdeviceGateway {
     }
 
     func setDeviceEndpointIp(_ ip: String?) {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] setDeviceEndpointIp(\(ip ?? "nil")) called")
         guard self.deviceEndpointIp != ip else {
             debugLog("[IdeviceGateway] setDeviceEndpointIp: IP is already \(ip ?? "nil"), skipping invalidation")
@@ -306,6 +313,10 @@ internal final class IdeviceGateway {
     }
 
     private func ensureRPConnection() throws {
+        // Boot checks can request the tunnel concurrently. Only one owns creation
+        // and fallback cleanup; later callers reuse the completed handles.
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] ensureRPConnection() started, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
         if adapter != nil && handshake != nil {
             verboseLog("[IdeviceGateway] ensureRPConnection() using existing connection")
