@@ -92,6 +92,8 @@ internal final class IdeviceGateway {
     private var handshake: OpaquePointer? = nil
     private var deviceEndpointIp: String? = nil
     private var isInitialized = false
+    private var coreDeviceFallbackData: Data?
+    private var coreDeviceProvider: OpaquePointer?
 
     private(set) var isRPPairing: Bool = false
     private(set) var pairingFileType: PairingProtocol = .unknown
@@ -148,6 +150,7 @@ internal final class IdeviceGateway {
     private func cleanup() {
         debugLog("[IdeviceGateway] cleanup() called")
         isInitialized = false
+        coreDeviceFallbackData = nil
         self.pairingFileData = nil
         
         if let pairingFile = self.pairingFile {
@@ -173,6 +176,10 @@ internal final class IdeviceGateway {
             adapter_free(adapter)
             self.adapter = nil
         }
+        if let provider = coreDeviceProvider {
+            idevice_provider_free(provider)
+            coreDeviceProvider = nil
+        }
     }
 
     private func verifyInitialized() throws {
@@ -191,6 +198,10 @@ internal final class IdeviceGateway {
         if let adapter = adapter {
             adapter_free(adapter)
             self.adapter = nil
+        }
+        if let provider = coreDeviceProvider {
+            idevice_provider_free(provider)
+            coreDeviceProvider = nil
         }
     }
 
@@ -212,6 +223,10 @@ internal final class IdeviceGateway {
             debugLog("[IdeviceGateway] setDeviceEndpointIp invalidating adapter")
             adapter_free(adapter)
             self.adapter = nil
+        }
+        if let provider = coreDeviceProvider {
+            idevice_provider_free(provider)
+            coreDeviceProvider = nil
         }
     }
 
@@ -238,6 +253,15 @@ internal final class IdeviceGateway {
         }
 
         let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any]
+        // A separately imported, device-specific Lockdown record is optional.
+        // Keeping it nested leaves the existing Remote Pairing identity intact.
+        if let fallback = plist?["CoreDeviceFallbackPairing"] as? [String: Any] {
+            let fallbackType = try Self.validatePairingFile(from: fallback)
+            guard fallbackType == .lockdown else {
+                throw IdeviceGatewayError.invalidPairingFile(reason: "CoreDevice fallback requires a Lockdown pairing record")
+            }
+            coreDeviceFallbackData = try PropertyListSerialization.data(fromPropertyList: fallback, format: .xml, options: 0)
+        }
         do {
             let pairingType = try Self.validatePairingFile(from: plist)
             self.pairingFileData = data
@@ -335,6 +359,18 @@ internal final class IdeviceGateway {
             }
             debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing failed with code: \(code), subCode: \(subCode), message: \(msg)")
             defer { idevice_error_free(err) }
+
+            if coreDeviceFallbackData != nil && msg.contains("createListener") {
+                debugLog("[IdeviceGateway] Remote Pairing listener rejected; trying configured CoreDevice fallback")
+                do {
+                    try ensureCoreDeviceFallbackConnection()
+                    return
+                } catch {
+                    let failure = IdeviceGatewayError.connectionFailed("Remote Pairing: \(msg). CoreDevice fallback: \(error.localizedDescription)")
+                    lastError = failure
+                    throw failure
+                }
+            }
             
             if isPairingError(err) {
                 let reason = "Handshake failed: \(msg.isEmpty ? "Unknown FFI error" : msg)"
@@ -348,6 +384,56 @@ internal final class IdeviceGateway {
             }
         }
         debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing succeeded, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
+    }
+
+    private func ensureCoreDeviceFallbackConnection() throws {
+        guard let data = coreDeviceFallbackData, let endpoint = deviceEndpointIp else {
+            throw IdeviceGatewayError.noConnection
+        }
+        invalidateConnection()
+
+        var record: OpaquePointer?
+        let parseError = data.withUnsafeBytes { bytes in
+            idevice_pairing_file_from_bytes(bytes.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(data.count), &record)
+        }
+        if let parseError = parseError {
+            defer { idevice_error_free(parseError) }
+            throw IdeviceGatewayError.connectionFailed("CoreDevice pairing parse failed: \(getErrorMessage(from: parseError))")
+        }
+        guard let record = record else { throw IdeviceGatewayError.noConnection }
+
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_port = MinimuxerConstants.lockdowndPort.bigEndian
+        address.sin_addr.s_addr = inet_addr(endpoint)
+
+        // The TCP provider consumes the parsed record, including on creation failure.
+        let providerError = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { rebound in
+                idevice_tcp_provider_new(rebound, record, MinimuxerConstants.appName, &coreDeviceProvider)
+            }
+        }
+        if let providerError = providerError {
+            let reason = getErrorMessage(from: providerError)
+            defer { idevice_error_free(providerError) }
+            invalidateConnection()
+            throw IdeviceGatewayError.connectionFailed("CoreDevice provider failed: \(reason)")
+        }
+        guard let provider = coreDeviceProvider else { throw IdeviceGatewayError.noConnection }
+
+        let tunnelError = tunnel_create_usb(provider, &adapter, &handshake)
+        if let tunnelError = tunnelError {
+            let reason = getErrorMessage(from: tunnelError)
+            idevice_error_free(tunnelError)
+            invalidateConnection()
+            throw IdeviceGatewayError.connectionFailed("CoreDevice tunnel failed: \(reason)")
+        }
+        guard adapter != nil && handshake != nil else {
+            invalidateConnection()
+            throw IdeviceGatewayError.connectionFailed("CoreDevice returned incomplete tunnel handles")
+        }
+        debugLog("[IdeviceGateway] CoreDevice fallback tunnel established")
     }
 
     private func isPairingError(_ err: UnsafeMutablePointer<IdeviceFfiError>) -> Bool {
@@ -686,7 +772,7 @@ internal final class IdeviceGateway {
                 try ensureRPConnection()
             } catch {
                 debugLog("[IdeviceGateway] fetchUDID() ensureRPConnection failed with error: \(error)")
-                return nil
+                throw error
             }
             guard let adapter = adapter, let handshake = handshake else {
                 debugLog("[IdeviceGateway] fetchUDID() adapter (\(String(describing: adapter))) or handshake (\(String(describing: handshake))) is nil")

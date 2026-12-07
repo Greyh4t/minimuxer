@@ -207,9 +207,8 @@ final internal class MinimuxerImpl: MinimuxerAPI {
         do {
             return try await action()
         } catch let err as IdeviceGatewayError {
-            if case .connectionFailed(let reason) = err,
-               reason.lowercased().contains("broken pipe") || reason.lowercased().contains("brokenpipe") {
-                throw MinimuxerError.noVPN("VPN tunnel connection severed \(context). Cause: \(reason)")
+            if case .connectionFailed(let reason) = err {
+                throw MinimuxerError.noVPN("Device transport failed \(context). Cause: \(reason)")
             }
             return fallback
         } catch {
