@@ -1922,6 +1922,12 @@ internal final class IdeviceGateway {
         // 5. Accept device pairing connection (blocking)
         var pairedRpf: OpaquePointer? = nil
         var hostAltIrk = [UInt8](repeating: 0, count: 16)
+        var peerDevice: UnsafeMutablePointer<RpPairingPeerDeviceC>? = nil
+        defer {
+            if let peerDevice {
+                rppairing_peer_device_free(peerDevice)
+            }
+        }
 
         // Wrap pin closure in convention(c) safe context block
         class PinContext {
@@ -1947,7 +1953,9 @@ internal final class IdeviceGateway {
                 ctxObj.callback(pinStr)
             },
             pinContextPtr,
+            nil,
             &hostAltIrk,
+            &peerDevice,
             &pairedRpf
         )
 
