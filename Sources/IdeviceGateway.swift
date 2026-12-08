@@ -95,6 +95,9 @@ internal final class IdeviceGateway {
     private var coreDeviceFallbackData: Data?
     private var coreDeviceProvider: OpaquePointer?
     private let connectionLock = NSRecursiveLock()
+    // iOS permits an already-open misagent session to install profiles while locked,
+    // but rejects opening a new one. Keep only the services needed for refresh.
+    private var refreshServices: [String: OpaquePointer] = [:]
 
     private(set) var isRPPairing: Bool = false
     private(set) var pairingFileType: PairingProtocol = .unknown
@@ -152,6 +155,7 @@ internal final class IdeviceGateway {
         connectionLock.lock()
         defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] cleanup() called")
+        clearRefreshServices()
         isInitialized = false
         coreDeviceFallbackData = nil
         self.pairingFileData = nil
@@ -196,6 +200,7 @@ internal final class IdeviceGateway {
         connectionLock.lock()
         defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
+        clearRefreshServices()
         if let handshake = handshake {
             rsd_handshake_free(handshake)
             self.handshake = nil
@@ -220,21 +225,7 @@ internal final class IdeviceGateway {
         }
         self.deviceEndpointIp = ip
         
-        // Invalidate current cached connections
-        if handshake != nil {
-            debugLog("[IdeviceGateway] setDeviceEndpointIp invalidating handshake")
-            rsd_handshake_free(handshake)
-            self.handshake = nil
-        }
-        if adapter != nil {
-            debugLog("[IdeviceGateway] setDeviceEndpointIp invalidating adapter")
-            adapter_free(adapter)
-            self.adapter = nil
-        }
-        if let provider = coreDeviceProvider {
-            idevice_provider_free(provider)
-            coreDeviceProvider = nil
-        }
+        invalidateConnection()
     }
 
     func setLogging(_ enabled: Bool) {
@@ -464,13 +455,54 @@ internal final class IdeviceGateway {
         return false
     }
 
+    // Called under connectionLock, before releasing the parent RSD transport.
+    private func clearRefreshServices() {
+        if let client = refreshServices.removeValue(forKey: "misagent") {
+            misagent_client_free(client)
+        }
+        if let client = refreshServices.removeValue(forKey: "lockdownd") {
+            lockdownd_client_free(client)
+        }
+    }
+
+    private func prepareProfileRefreshSession() throws {
+        try performWithService(
+            connect: misagent_connect_rsd,
+            cleanup: misagent_client_free,
+            serviceName: "misagent"
+        ) { client in
+            var profiles: UnsafeMutablePointer<UnsafeMutablePointer<UInt8>?>?
+            var lengths: UnsafeMutablePointer<Int>?
+            var count = 0
+            let error = misagent_copy_all(client, &profiles, &lengths, &count)
+            if let error = error {
+                defer { idevice_error_free(error) }
+                throw IdeviceGatewayError.serviceError("Profile session validation failed: \(getErrorMessage(from: error))")
+            }
+            misagent_free_profiles(profiles, lengths, count)
+            debugLog("[IdeviceGateway] Profile refresh session prepared and verified")
+        }
+    }
+
     private func performWithService<T>(
         connect: @escaping (OpaquePointer?, OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
         cleanup: @escaping (OpaquePointer?) -> Void,
         serviceName: String,
         action: (OpaquePointer) throws -> T
     ) throws -> T {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] performWithService(\(serviceName)) started")
+        if let client = refreshServices[serviceName] {
+            debugLog("[IdeviceGateway] Reusing retained refresh service: \(serviceName)")
+            do {
+                return try action(client)
+            } catch {
+                refreshServices.removeValue(forKey: serviceName)
+                cleanup(client)
+                throw error
+            }
+        }
         try ensureRPConnection()
         var client: OpaquePointer? = nil
         var err = connect(adapter, handshake, &client)
@@ -484,7 +516,12 @@ internal final class IdeviceGateway {
             }
             debugLog("[IdeviceGateway] performWithService(\(serviceName)) connect failed with code: \(code), subCode: \(subCode), message: \(msg)")
             idevice_error_free(firstErr)
-            
+            // A locked service cannot be opened by replacing an otherwise healthy
+            // tunnel. Preserve the other refresh session instead of destroying it.
+            if code == 32 || msg.contains("PasswordProtected") {
+                throw IdeviceGatewayError.serviceError("Unlock required to open \(serviceName): \(msg)")
+            }
+
             invalidateConnection()
             
             // Retry once with a fresh connection tunnel
@@ -526,6 +563,17 @@ internal final class IdeviceGateway {
         guard let client = client else {
             debugLog("[IdeviceGateway] performWithService(\(serviceName)) client is nil")
             throw IdeviceGatewayError.serviceError("Connected client for \(serviceName) was nil")
+        }
+        if serviceName == "lockdownd" || serviceName == "misagent" {
+            refreshServices[serviceName] = client
+            debugLog("[IdeviceGateway] Retained refresh service opened: \(serviceName)")
+            do {
+                return try action(client)
+            } catch {
+                refreshServices.removeValue(forKey: serviceName)
+                cleanup(client)
+                throw error
+            }
         }
         defer {
             verboseLog("[IdeviceGateway] performWithService(\(serviceName)) performing cleanup")
@@ -775,67 +823,34 @@ internal final class IdeviceGateway {
     }
 
     private func syncFetchUDID() throws -> String? {
+        connectionLock.lock()
+        defer { connectionLock.unlock() }
         debugLog("[IdeviceGateway] fetchUDID() started, isRPPairing: \(isRPPairing) (mode = .\(pairingFileType))")
         try verifyInitialized()
         if isRPPairing {
-            do {
-                verboseLog("[IdeviceGateway] fetchUDID() calling ensureRPConnection()")
-                try ensureRPConnection()
-            } catch {
-                debugLog("[IdeviceGateway] fetchUDID() ensureRPConnection failed with error: \(error)")
-                throw error
+            let udid: String? = try performWithService(
+                connect: lockdownd_connect_rsd,
+                cleanup: lockdownd_client_free,
+                serviceName: "lockdownd"
+            ) { client in
+                var value: plist_t?
+                let error = lockdownd_get_value(client, "UniqueDeviceID", nil, &value)
+                if let error = error {
+                    defer { idevice_error_free(error) }
+                    throw IdeviceGatewayError.serviceError("UDID query failed: \(getErrorMessage(from: error))")
+                }
+                guard let value = value else { return nil }
+                defer { safeFreePlist(value) }
+                return getRustPlistString(value)
             }
-            guard let adapter = adapter, let handshake = handshake else {
-                debugLog("[IdeviceGateway] fetchUDID() adapter (\(String(describing: adapter))) or handshake (\(String(describing: handshake))) is nil")
-                return nil
-            }
-            var lockdownClient: OpaquePointer? = nil
-            verboseLog("[IdeviceGateway] fetchUDID() connecting lockdownd_connect_rsd")
-            var connectErr = lockdownd_connect_rsd(adapter, handshake, &lockdownClient)
-            if let firstErr = connectErr {
-                debugLog("[IdeviceGateway] fetchUDID() lockdownd_connect_rsd failed on existing connection, invalidating and retrying with fresh connection")
-                idevice_error_free(firstErr)
-                invalidateConnection()
-                
+            if udid != nil && refreshServices["misagent"] == nil {
                 do {
-                    try ensureRPConnection()
-                    guard let freshAdapter = self.adapter, let freshHandshake = self.handshake else { return nil }
-                    connectErr = lockdownd_connect_rsd(freshAdapter, freshHandshake, &lockdownClient)
-                    if let secondErr = connectErr {
-                        debugLog("[IdeviceGateway] fetchUDID() lockdownd_connect_rsd retry failed")
-                        idevice_error_free(secondErr)
-                        invalidateConnection()
-                        return nil
-                    }
+                    try prepareProfileRefreshSession()
                 } catch {
-                    debugLog("[IdeviceGateway] fetchUDID() retry ensureRPConnection failed with error: \(error)")
-                    return nil
+                    debugLog("[IdeviceGateway] Profile refresh session is not prepared: \(error.localizedDescription)")
                 }
             }
-            guard let client = lockdownClient else {
-                debugLog("[IdeviceGateway] fetchUDID() lockdownClient is nil after connect")
-                return nil
-            }
-            defer { lockdownd_client_free(client) }
-            
-            var plistVal: plist_t? = nil
-            verboseLog("[IdeviceGateway] fetchUDID() calling lockdownd_get_value for UniqueDeviceID")
-            let valErr = lockdownd_get_value(client, "UniqueDeviceID", nil, &plistVal)
-            if let valErr = valErr {
-                debugLog("[IdeviceGateway] fetchUDID() lockdownd_get_value failed")
-                safeFreeError(valErr)
-                return nil
-            }
-            if let plistVal = plistVal {
-                defer {
-                    safeFreePlist(plistVal)
-                }
-                let udid = getRustPlistString(plistVal)
-                verboseLog("[IdeviceGateway] fetchUDID() getRustPlistString returned UDID: \(String(describing: udid))")
-                return udid
-            }
-            debugLog("[IdeviceGateway] fetchUDID() plistVal is nil")
-            return nil
+            return udid
         } else {
             var conn: OpaquePointer? = nil
             let err = idevice_usbmuxd_new_default_connection(0, &conn)
